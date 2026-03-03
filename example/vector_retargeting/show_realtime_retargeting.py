@@ -119,9 +119,20 @@ def start_retargeting(queue: multiprocessing.Queue, robot_dir: str, config_path:
     # Different robot loader may have different orders for joints
     sapien_joint_names = [joint.get_name() for joint in robot.get_active_joints()]
     retargeting_joint_names = retargeting.joint_names
+
+    print(f"\nSapien joint order:")
+    for i, name in enumerate(sapien_joint_names):
+        print(f"  {i}: {name}")
+
+    print(f"\nRetargeting joint order:")
+    for i, name in enumerate(retargeting_joint_names):
+        print(f"  {i}: {name}")
+
     retargeting_to_sapien = np.array(
         [retargeting_joint_names.index(name) for name in sapien_joint_names]
     ).astype(int)
+
+    print(f"\nRetargeting to Sapien mapping: {retargeting_to_sapien}\n")
 
     while True:
         try:
@@ -153,6 +164,13 @@ def start_retargeting(queue: multiprocessing.Queue, robot_dir: str, config_path:
                 ref_value = joint_pos[task_indices, :] - joint_pos[origin_indices, :]
             qpos = retargeting.retarget(ref_value)
             robot.set_qpos(qpos[retargeting_to_sapien])
+            
+            
+            # Debug: print retargeted positions
+            qpos_str = '[' + ', '.join([f'{x:.2f}' for x in qpos]) + ']'
+            print(f"Retargeted positions (rad): {qpos_str}")
+            # print(f"Retargeted positions (deg): {np.rad2deg(qpos)}")
+
 
         for _ in range(2):
             viewer.render()
@@ -160,16 +178,50 @@ def start_retargeting(queue: multiprocessing.Queue, robot_dir: str, config_path:
 
 def produce_frame(queue: multiprocessing.Queue, camera_path: Optional[str] = None):
     if camera_path is None:
-        cap = cv2.VideoCapture(0)
+        try:
+            import pyrealsense2 as rs
+
+            ctx = rs.context()
+            devices = ctx.query_devices()
+            d435 = None
+            for dev in devices:
+                if "D435" in dev.get_info(rs.camera_info.name):
+                    d435 = dev
+                    break
+            if d435 is None:
+                raise RuntimeError("No RealSense D435 found")
+
+            pipeline = rs.pipeline()
+            config = rs.config()
+            config.enable_device(d435.get_info(rs.camera_info.serial_number))
+            config.enable_stream(rs.stream.color, 640, 480, rs.format.bgr8, 30)
+            pipeline.start(config)
+
+            while True:
+                frames = pipeline.wait_for_frames()
+                color_frame = frames.get_color_frame()
+                if not color_frame:
+                    continue
+                image = np.asanyarray(color_frame.get_data())
+                queue.put(image)
+                time.sleep(1 / 30.0)
+        except Exception as e:
+            logger.error(f"RealSense error: {e}. Falling back to cv2.VideoCapture(0).")
+            cap = cv2.VideoCapture(0)
+            while cap.isOpened():
+                success, image = cap.read()
+                time.sleep(1 / 30.0)
+                if not success:
+                    continue
+                queue.put(image)
     else:
         cap = cv2.VideoCapture(camera_path)
-
-    while cap.isOpened():
-        success, image = cap.read()
-        time.sleep(1 / 30.0)
-        if not success:
-            continue
-        queue.put(image)
+        while cap.isOpened():
+            success, image = cap.read()
+            time.sleep(1 / 30.0)
+            if not success:
+                continue
+            queue.put(image)
 
 
 def main(
