@@ -1,0 +1,26 @@
+retargeting:
+  type: vector
+  urdf_path: xhand/xhand_right.urdf
+
+  # Target refers to the retargeting target, which is the robot hand
+  # Vector retargeting: matches vectors from origin links (palm) to task links (fingertips/middle joints)
+  target_origin_link_names: [ "right_hand_link", "right_hand_link", "right_hand_link", "right_hand_link", "right_hand_link",
+                              "right_hand_link", "right_hand_link", "right_hand_link", "right_hand_link", "right_hand_link" ]
+  target_task_link_names: [ "right_hand_thumb_rota_tip", "right_hand_index_rota_tip", "right_hand_mid_tip", "right_hand_ring_tip", "right_hand_pinky_tip",
+                            "right_hand_thumb_rota_link2", "right_hand_index_rota_link1", "right_hand_mid_link1", "right_hand_ring_link1", "right_hand_pinky_link1" ]
+
+  # Scaling factor: robot hand to human hand size ratio
+  # XHand is slightly larger than human hand
+  scaling_factor: 1.3
+
+  # Source refers to the retargeting input, which usually corresponds to the human hand
+  # The joint indices of human hand joint which corresponds to each link in the target_link_names
+  # MediaPipe hand landmarks: 0=wrist, 4=thumb_tip, 8=index_tip, 12=middle_tip, 16=ring_tip, 20=pinky_tip
+  #                           2=thumb_middle, 6=index_middle, 10=middle_middle, 14=ring_middle, 18=pinky_middle
+  # First row: origin indices (all from wrist=0)
+  # Second row: task indices (fingertips and middle joints)
+  target_link_human_indices: [ [ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 ],
+                               [ 4, 8, 12, 16, 20, 2, 6, 10, 14, 18 ] ]
+
+  # A smaller alpha means stronger filtering, i.e. more smooth but also larger latency
+  low_pass_alpha: 0.6

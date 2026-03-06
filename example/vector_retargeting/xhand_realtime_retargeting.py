@@ -62,6 +62,11 @@ class XHandRealtimeRetargeting:
         logger.info(f"Loading retargeting config from {config_path}")
         self.retargeting = RetargetingConfig.load_from_file(config_path).build()
 
+        # Log which optimizer is being used
+        optimizer_type = self.retargeting.optimizer.__class__.__name__
+        logger.info(f"✓ Using optimizer: {optimizer_type}")
+        logger.info(f"✓ Retargeting type: {self.retargeting.optimizer.retargeting_type}")
+
         # Setup hand detector
         hand_type = "Right" if "right" in config_path.lower() else "Left"
         logger.info(f"Initializing hand detector for {hand_type} hand")
