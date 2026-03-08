@@ -37,7 +37,7 @@ _CAM_TO_ROBOT = np.array([
     [0,  0,  1],   # robot X ← camera Z (depth)
     [-1, 0,  0],   # robot Y ← -camera X
     [0, -1,  0],   # robot Z ← -camera Y
-], dtype=np.float32)
+], dtype=np.float64)
 
 
 # ── Tracker ──────────────────────────────────────────────────────────────────
