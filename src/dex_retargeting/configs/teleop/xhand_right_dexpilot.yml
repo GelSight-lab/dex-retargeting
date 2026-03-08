@@ -13,7 +13,7 @@ retargeting:
   # finger_tip_link_names: [ "right_hand_thumb_rota_tip", "right_hand_index_rota_tip"]
 # the following parameters are for Yuxiang's right hand. The scaling factor is the robot hand to human hand ratio.
 # Usually you will see bending pinky on robot hand, because xhand's primary fingers have similar lengths. 
-  scaling_factor: 1.2
+  scaling_factor: 1.4
 
   # A smaller alpha means stronger filtering, i.e. more smooth but also larger latency
   low_pass_alpha: 0.9
