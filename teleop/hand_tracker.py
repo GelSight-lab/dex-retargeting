@@ -111,7 +111,7 @@ class HandTrackerThread(threading.Thread):
             cf = frames.get_color_frame()
             if not cf:
                 return None, None, 640, 480
-            bgr = np.asanyarray(cf.get_data())
+            bgr = np.asarray(cf.get_data())
             h, w = bgr.shape[:2]
             depth = frames.get_depth_frame() if self.use_depth else None
             return bgr, depth, w, h
