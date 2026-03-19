@@ -42,14 +42,45 @@ from xhand_controller import XHandController
 from wrist_tracker import WristTracker
 
 
-def _open_realsense(fps: int = 30):
-    """Open RealSense colour + depth streams. Returns (pipeline, align) or raises."""
+def _open_realsense(fps: int = 30, serial: Optional[str] = None):
+    """Open RealSense D435 colour + depth streams. Returns (pipeline, align) or raises.
+
+    If *serial* is given, opens that specific device.
+    Otherwise, auto-selects the first D435/D435i found.
+    """
     import pyrealsense2 as rs
     ctx = rs.context()
-    if not ctx.query_devices():
+    devices = ctx.query_devices()
+    if not devices:
         raise RuntimeError("No RealSense devices found")
+
+    if serial:
+        target_serial = serial
+        # Verify the requested serial is present
+        found = any(d.get_info(rs.camera_info.serial_number) == serial for d in devices)
+        if not found:
+            raise RuntimeError(f"RealSense device with serial {serial!r} not found")
+        logger.info(f"Connecting to RealSense serial={serial}")
+    else:
+        # Prefer D435 / D435i
+        target_serial = None
+        for d in devices:
+            name = d.get_info(rs.camera_info.name)
+            if "D435" in name:
+                target_serial = d.get_info(rs.camera_info.serial_number)
+                logger.info(f"Auto-selected RealSense D435: {name} (serial={target_serial})")
+                break
+        if target_serial is None:
+            # Fall back to first available device
+            d = devices[0]
+            target_serial = d.get_info(rs.camera_info.serial_number)
+            logger.warning(
+                f"No D435 found; using {d.get_info(rs.camera_info.name)} (serial={target_serial})"
+            )
+
     pipeline = rs.pipeline()
     cfg = rs.config()
+    cfg.enable_device(target_serial)
     cfg.enable_stream(rs.stream.color, 640, 480, rs.format.bgr8, fps)
     cfg.enable_stream(rs.stream.depth, 640, 480, rs.format.z16, fps)
     pipeline.start(cfg)
@@ -75,6 +106,7 @@ class XHandFrankaTeleop:
         kd: int = 0,
         tor_max: int = 300,
         camera_path: Optional[str] = None,
+        camera_serial: Optional[str] = None,
         use_display: bool = True,
     ):
         hand_type = "Right" if "right" in config_path.lower() else "Left"
@@ -84,7 +116,7 @@ class XHandFrankaTeleop:
         self.retargeting = RetargetingConfig.load_from_file(config_path).build()
 
         # Camera + background tracker thread
-        capture, align = self._open_camera(camera_path)
+        capture, align = self._open_camera(camera_path, camera_serial)
         self._capture = capture
         detector = SingleHandDetector(hand_type=hand_type, selfie=False)
         self.tracker = HandTrackerThread(
@@ -112,10 +144,10 @@ class XHandFrankaTeleop:
 
     # ── Camera setup ──────────────────────────────────────────────────────────
 
-    def _open_camera(self, camera_path):
+    def _open_camera(self, camera_path, camera_serial: Optional[str] = None):
         if camera_path is None:
             try:
-                pipeline, align = _open_realsense()
+                pipeline, align = _open_realsense(serial=camera_serial)
                 logger.info("RealSense opened (colour + depth)")
                 return pipeline, align
             except Exception as e:
@@ -290,6 +322,7 @@ def main(
     kd: int = 0,
     tor_max: int = 300,
     camera_path: Optional[str] = None,
+    camera_serial: Optional[str] = None,
     no_display: bool = False,
 ):
     """XHand finger + Franka wrist teleoperation from a single camera."""
@@ -310,6 +343,7 @@ def main(
         kd=kd,
         tor_max=tor_max,
         camera_path=camera_path,
+        camera_serial=camera_serial,
         use_display=not no_display,
     ).run()
 
