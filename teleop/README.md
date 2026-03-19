@@ -100,7 +100,7 @@ conda activate <your-env>
 cd /home/yxma/src/vr-dex-retargeting/teleop
 
 python teleop_xhand_franka.py \
-    --franka-side right \
+    --franka-side left \
     --hand-type right \
     --retargeting-type dexpilot \
     --pos-scale 1.0
