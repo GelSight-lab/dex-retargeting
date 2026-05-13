@@ -14,13 +14,50 @@ retargeting:
 
 # the following parameters are for Yuxiang's right hand. The scaling factor is the robot hand to human hand ratio.
 # Usually you will see bending pinky on robot hand, because xhand's primary fingers have similar lengths. 
-  scaling_factor: 1.3
+  scaling_factor: 1.4
 
   # A smaller alpha means stronger filtering, i.e. more smooth but also larger latency
   low_pass_alpha: 0.9
 
-  project_dist: 0.03
-  escape_dist: 0.03
+  project_dist: 0.05
+  escape_dist: 0.07
+  wrist_weight: 10.0  # default: len_proj + num_fingers (= 15 for 5-finger hand). Set to 0 to disable.
+  # Reward (negative loss) on the thumb abduction joint when any thumb-finger pinch is detected.
+  # Linear in qpos: loss -= weight * thumb_bend_qpos. Auto-detects the "*thumb*bend*" target joint.
+  # Tune up if the thumb under-abducts during pinches; tune down if it slams into the upper limit.
+  pinch_abduction_reward_weight: 0.07
+  # Disable horizontal (abduction) movement of the index finger by clamping the joint to 0.
+  joint_limit_overrides:
+    right_hand_index_bend_joint: [0.0, 0.0]
+  # DexForce-style force injection on the modulated flexion joints during pinch:
+  #   τ_des  = max(0, sum_activation − threshold) * tactile_torque_scale
+  #   q_goal = q_current + τ_des / kp     (kp = the static --kp from CLI)
+  # Pick so (peak_sum − threshold) * scale ≈ desired peak torque (e.g. 200–400).
+  tactile_torque_scale: 0.05
+  # Per-pair thumb-vs-finger angle priors. Each term is gated on its own pinch detection
+  # (geometric distance < project_dist AND, if configured, tactile contact). Disabled when
+  # not pinching, so resting-hand poses are unaffected.
+  # Direction vector = (end_link - base_link). Using link2 -> tip aligns each vector with
+  # the distal phalanx (upper half of the finger). The thumb vector is shared across pairs.
+  thumb_base_link_name: "right_hand_thumb_rota_link2"
+  thumb_end_link_name: "right_hand_thumb_rota_tip"
+  thumb_finger_angle_pairs:
+    - finger_base_link_name: "right_hand_index_rota_link2"
+      finger_end_link_name: "right_hand_index_rota_tip"
+      weight: 0.3
+      angle_deg: 40.0
+    - finger_base_link_name: "right_hand_mid_link2"
+      finger_end_link_name: "right_hand_mid_tip"
+      weight: 0.3
+      angle_deg: 50.0
+    - finger_base_link_name: "right_hand_ring_link2"
+      finger_end_link_name: "right_hand_ring_tip"
+      weight: 0.3
+      angle_deg: 60.0
+    - finger_base_link_name: "right_hand_pinky_link2"
+      finger_end_link_name: "right_hand_pinky_tip"
+      weight: 0.3
+      angle_deg: 70.0
 
 # retargeting:
 #   type: DexPilot

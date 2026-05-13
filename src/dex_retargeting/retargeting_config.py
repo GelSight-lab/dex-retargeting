@@ -1,4 +1,4 @@
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import List, Optional, Dict, Any, Tuple
 from typing import Union
@@ -52,6 +52,43 @@ class RetargetingConfig:
     # DexPilot optimizer parameters
     project_dist: float = 0.03
     escape_dist: float = 0.05
+    wrist_weight: Optional[float] = None
+    # Shared thumb endpoints for the thumb-vs-other-finger angle terms. The thumb direction
+    # vector is (thumb_end_link_name - thumb_base_link_name).
+    thumb_base_link_name: Optional[str] = None
+    thumb_end_link_name: Optional[str] = None
+    # List of thumb-vs-finger angle pairs. Each entry is a dict with:
+    #   finger_base_link_name, finger_end_link_name, weight, angle_deg
+    # Loss = sum over pairs of weight * (cos(thumb_dir . finger_dir) - cos(angle_deg))^2
+    thumb_finger_angle_pairs: List[Dict[str, Any]] = field(default_factory=list)
+
+    # Pinch abduction reward (DexPilot only). When ANY thumb-finger pinch is active,
+    # subtract `pinch_abduction_reward_weight * thumb_bend_qpos` from the loss, encouraging
+    # a wider abduction during grasps. The joint is auto-detected (first target joint with
+    # both "thumb" and "bend" in its name) unless `pinch_abduction_joint_name` is set.
+    # Set weight to 0 to disable.
+    pinch_abduction_reward_weight: float = 0.0
+    pinch_abduction_joint_name: Optional[str] = None
+
+    # Per-joint limit overrides applied AFTER URDF limits. Set [a, a] to freeze a joint at `a`.
+    # Example: { right_hand_index_bend_joint: [0.0, 0.0] } disables index abduction.
+    # Joint names must appear in target_joint_names.
+    joint_limit_overrides: Dict[str, List[float]] = field(default_factory=dict)
+
+    # Teleop-only (not used by optimizer). Maps tactile sensor activation excess (above
+    # threshold) to a desired *joint torque*, which the teleop loop then converts to a
+    # position-goal offset via DexForce's inversion of τ = kp·(q_goal − q_current):
+    #   τ_des  = max(0, sum_activation − threshold) * tactile_torque_scale
+    #   q_goal = q_current + τ_des / kp
+    # Active only while a pinch is detected.
+    tactile_torque_scale: float = 0.05
+
+    # Legacy single-pair shortcut (thumb vs index). If thumb_finger_angle_pairs is empty and
+    # thumb_index_parallel_weight > 0, these are synthesized into one entry at load time.
+    thumb_index_parallel_weight: float = 0.0
+    thumb_index_angle_deg: float = 0.0
+    index_base_link_name: Optional[str] = None
+    index_end_link_name: Optional[str] = None
 
     # Joint limit tag
     has_joint_limits: bool = True
@@ -164,6 +201,25 @@ class RetargetingConfig:
         config = RetargetingConfig(**cfg)
         return config
 
+    def _resolved_thumb_finger_angle_pairs(self) -> List[Dict[str, Any]]:
+        """Return thumb_finger_angle_pairs, synthesizing a legacy thumb-index entry if needed."""
+        if self.thumb_finger_angle_pairs:
+            return list(self.thumb_finger_angle_pairs)
+        if (
+            self.thumb_index_parallel_weight > 0.0
+            and self.index_base_link_name is not None
+            and self.index_end_link_name is not None
+        ):
+            return [
+                {
+                    "finger_base_link_name": self.index_base_link_name,
+                    "finger_end_link_name": self.index_end_link_name,
+                    "weight": float(self.thumb_index_parallel_weight),
+                    "angle_deg": float(self.thumb_index_angle_deg),
+                }
+            ]
+        return []
+
     def build(self) -> SeqRetargeting:
         from dex_retargeting.optimizer import (
             VectorOptimizer,
@@ -225,6 +281,12 @@ class RetargetingConfig:
                 scaling=self.scaling_factor,
                 project_dist=self.project_dist,
                 escape_dist=self.escape_dist,
+                wrist_weight=self.wrist_weight,
+                thumb_base_link_name=self.thumb_base_link_name,
+                thumb_end_link_name=self.thumb_end_link_name,
+                thumb_finger_angle_pairs=self._resolved_thumb_finger_angle_pairs(),
+                pinch_abduction_reward_weight=self.pinch_abduction_reward_weight,
+                pinch_abduction_joint_name=self.pinch_abduction_joint_name,
             )
         else:
             raise RuntimeError()
@@ -254,6 +316,28 @@ class RetargetingConfig:
             has_joint_limits=self.has_joint_limits,
             lp_filter=lp_filter,
         )
+
+        if self.joint_limit_overrides:
+            target_names = optimizer.target_joint_names
+            limits = retargeting.joint_limits.copy()
+            for joint_name, bounds in self.joint_limit_overrides.items():
+                if joint_name not in target_names:
+                    raise ValueError(
+                        f"joint_limit_overrides: joint {joint_name!r} not in target_joint_names"
+                    )
+                if len(bounds) != 2:
+                    raise ValueError(
+                        f"joint_limit_overrides[{joint_name!r}] must be [lower, upper], got {bounds}"
+                    )
+                idx = target_names.index(joint_name)
+                limits[idx, 0] = float(bounds[0])
+                limits[idx, 1] = float(bounds[1])
+            optimizer.set_joint_limit(limits)
+            retargeting.joint_limits = limits
+            retargeting.last_qpos = np.clip(
+                retargeting.last_qpos, limits[:, 0], limits[:, 1]
+            ).astype(np.float32)
+
         return retargeting
 
 

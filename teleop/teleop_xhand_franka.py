@@ -108,12 +108,19 @@ class XHandFrankaTeleop:
         camera_path: Optional[str] = None,
         camera_serial: Optional[str] = None,
         use_display: bool = True,
+        print_currents: bool = False,
+        tactile_port: Optional[str] = None,
+        tactile_baud: int = 2_000_000,
+        tactile_threshold: float = 200.0,
+        pinch_flexion_delay: float = 0.0,
     ):
         hand_type = "Right" if "right" in config_path.lower() else "Left"
 
         # Retargeting
         RetargetingConfig.set_default_urdf_dir(robot_dir)
-        self.retargeting = RetargetingConfig.load_from_file(config_path).build()
+        cfg = RetargetingConfig.load_from_file(config_path)
+        self.tactile_torque_scale = float(cfg.tactile_torque_scale)
+        self.retargeting = cfg.build()
 
         # Camera + background tracker thread
         capture, align = self._open_camera(camera_path, camera_serial)
@@ -128,6 +135,7 @@ class XHandFrankaTeleop:
             protocol=protocol, serial_port=serial_port, baud_rate=baud_rate,
             kp=kp, kd=kd, tor_max=tor_max,
         )
+        self.xhand_kp = float(kp)  # cached for the DexForce τ_des → Δq inversion
 
         # Franka
         self.franka = FrankaPyArm(
@@ -140,7 +148,36 @@ class XHandFrankaTeleop:
             rot_scale=rot_scale,
         )
 
+        # Optional thumb tactile gate. When configured, pinches require tactile + geometric.
+        self.tactile = None
+        if tactile_port:
+            from tactile_reader import ThumbTactileReader
+            self.tactile = ThumbTactileReader(
+                port=tactile_port, baud=tactile_baud, threshold=tactile_threshold
+            )
+
+        # Pinch onset delay for thumb flexion (rota_joint1, rota_joint2). On the rising edge
+        # of any thumb-finger pinch, these joints are held at their pre-pinch values, then
+        # linearly ramp toward the optimizer target over `pinch_flexion_delay` seconds.
+        # The abduction (bend) joint is unaffected so it moves immediately. 0.0 disables.
+        self.pinch_flexion_delay = float(pinch_flexion_delay)
+        dof_names = list(self.retargeting.optimizer.robot.dof_joint_names)
+        self.thumb_flex_idx = [
+            i for i, n in enumerate(dof_names)
+            if "thumb" in n.lower() and "rota_joint" in n.lower()
+        ]
+        self._pinch_t0: Optional[float] = None
+        self._pre_pinch_flex: Optional[np.ndarray] = None
+        self._prev_pinch_active: bool = False
+        self._tactile_log_timer: float = 0.0
+        # Closed-loop tactile-force controller (see XHandTeleop in teleop_xhand.py).
+        self._tactile_q_offset: float = 0.0
+        self._tactile_target_sum: float = 200.0
+        self._tactile_ki: float = 5e-5
+        self._tactile_q_offset_max: float = 0.5
+
         self.use_display = use_display
+        self.print_currents = print_currents
 
     # ── Camera setup ──────────────────────────────────────────────────────────
 
@@ -168,6 +205,7 @@ class XHandFrankaTeleop:
         print("  r      reset Franka reference")
         print("  t      toggle rotation tracking")
         print("  p      toggle xhand powerless")
+        print("  c      recalibrate tactile sensor baseline (if --tactile-port set)")
         print("  q      quit")
         print("=" * 60 + "\n")
 
@@ -192,6 +230,8 @@ class XHandFrankaTeleop:
 
         # Start background camera thread
         self.tracker.start()
+        if self.tactile is not None:
+            self.tactile.start()
 
         last_qpos = np.zeros(12)
         powerless = False
@@ -222,15 +262,89 @@ class XHandFrankaTeleop:
                     ret_type = self.retargeting.optimizer.retargeting_type
                     ref = (joint_pos[indices, :] if ret_type == "POSITION"
                            else joint_pos[indices[1]] - joint_pos[indices[0]])
+                    # TEMP DISABLED: tactile gate on pinch detection. To re-enable,
+                    # flip `if False:` back to `if self.tactile is not None:`.
+                    if False:
+                        self.retargeting.optimizer.set_tactile_thumb_contact(
+                            self.tactile.is_in_contact()
+                        )
                     last_qpos = self.retargeting.retarget(ref)
-                    if not powerless:
-                        self.xhand.send(last_qpos)
 
-                    # Periodic qpos print (every 2 s)
+                    # Pinch flexion delay (see XHandTeleop in teleop_xhand.py for details).
+                    opt = self.retargeting.optimizer
+                    n_pairs = opt.num_fingers - 1
+                    pinch_active = bool(opt.projected[:n_pairs].any())
+                    # Auto-rebaseline the tactile sensor whenever NOT in pinch.
+                    if self.tactile is not None and not pinch_active:
+                        self.tactile.nudge_baseline()
+                    if self.pinch_flexion_delay > 0.0 and self.thumb_flex_idx:
+                        now_t = time.monotonic()
+                        if pinch_active and not self._prev_pinch_active:
+                            self._pinch_t0 = now_t
+                            self._pre_pinch_flex = last_qpos[self.thumb_flex_idx].copy()
+                        if pinch_active and self._pinch_t0 is not None:
+                            elapsed = now_t - self._pinch_t0
+                            ramp = min(elapsed / self.pinch_flexion_delay, 1.0)
+                            last_qpos[self.thumb_flex_idx] = (
+                                self._pre_pinch_flex * (1.0 - ramp)
+                                + last_qpos[self.thumb_flex_idx] * ramp
+                            )
+                        self._prev_pinch_active = pinch_active
+
+                    # Closed-loop tactile-force control (see teleop_xhand.py for details).
+                    if not powerless:
+                        if self.tactile is not None and pinch_active:
+                            from xhand_controller import TACTILE_MODULATED_INDICES
+                            sum_act = self.tactile.last_sum_activation()
+                            error = self._tactile_target_sum - sum_act
+                            self._tactile_q_offset += self._tactile_ki * error
+                            self._tactile_q_offset = max(
+                                0.0, min(self._tactile_q_offset, self._tactile_q_offset_max)
+                            )
+                            cur_pos = self.xhand.read_positions()
+                            overrides = {
+                                xi: float(cur_pos[xi]) + self._tactile_q_offset
+                                for xi in TACTILE_MODULATED_INDICES
+                            }
+                            self.xhand.send_with_override(last_qpos, overrides)
+
+                            now_dbg = time.time()
+                            if now_dbg - self._tactile_log_timer >= 0.5:
+                                parts = []
+                                for xi, label in [(10, "thumb_p"), (11, "thumb_d"),
+                                                  (1, "index_p"), (2, "index_d")]:
+                                    if xi in overrides:
+                                        qc = float(cur_pos[xi])
+                                        qg = overrides[xi]
+                                        parts.append(
+                                            f"{label}: q_cur={qc:.3f} q_goal={qg:.3f}"
+                                        )
+                                logger.info(
+                                    f"[tactile] sum={sum_act:6.0f} target={self._tactile_target_sum:.0f} "
+                                    f"err={error:+6.0f} Δq={self._tactile_q_offset:+.3f}  "
+                                    + " | ".join(parts)
+                                )
+                                self._tactile_log_timer = now_dbg
+                        else:
+                            # Reset the integrator outside of pinch.
+                            self._tactile_q_offset = 0.0
+                            self.xhand.send(last_qpos)
+
+                    # Periodic qpos / current print (every 2 s)
                     now = time.time()
                     if now - _log_timer >= 2.0:
                         qstr = "[" + ", ".join(f"{v:.2f}" for v in last_qpos) + "]"
                         logger.debug(f"xhand qpos: {qstr}")
+                        if self.print_currents:
+                            xhand_torques = self.xhand.read_torques()
+                            tstr = "[" + ", ".join(f"{v:.1f}" for v in xhand_torques) + "]"
+                            logger.info(f"xhand torques: {tstr}")
+                            try:
+                                franka_torques = self.franka.get_joint_torques()
+                                fstr = "[" + ", ".join(f"{v:.2f}" for v in franka_torques) + "]"
+                                logger.info(f"franka torques: {fstr}")
+                            except Exception as e:
+                                logger.warning(f"franka torque read failed: {e}")
                         _log_timer = now
 
                     # Franka wrist control
@@ -262,6 +376,22 @@ class XHandFrankaTeleop:
                         )
                         cv2.imshow("XHand + Franka Teleop", vis)
 
+                    # Tactile heatmap + rolling time-series plot (separate window).
+                    if self.tactile is not None:
+                        from tactile_reader import render_tactile_heatmap
+                        act = self.tactile.last_activation()
+                        if act is not None:
+                            cv2.imshow(
+                                "Tactile",
+                                render_tactile_heatmap(
+                                    act,
+                                    self.tactile.last_sum_activation(),
+                                    self.tactile.is_in_contact(),
+                                    history=self.tactile.history(),
+                                    threshold=self.tactile.threshold,
+                                ),
+                            )
+
                 # Keyboard
                 key = cv2.waitKey(1) & 0xFF
                 if key == ord("q"):
@@ -279,6 +409,8 @@ class XHandFrankaTeleop:
                     powerless = not powerless
                     self.xhand.set_mode(0 if powerless else 3)
                     logger.info(f"XHand powerless: {powerless}")
+                elif key == ord("c") and self.tactile is not None:
+                    self.tactile.request_recalibration()
 
         except KeyboardInterrupt:
             logger.info("Interrupted")
@@ -290,6 +422,8 @@ class XHandFrankaTeleop:
     def _cleanup(self):
         logger.info("Cleaning up...")
         self.tracker.stop()
+        if self.tactile is not None:
+            self.tactile.stop()
         self.xhand.close()
         self.franka.stop_impedance_control()
         self.franka.close()
@@ -324,6 +458,11 @@ def main(
     camera_path: Optional[str] = None,
     camera_serial: Optional[str] = None,
     no_display: bool = False,
+    print_currents: bool = False,
+    tactile_port: Optional[str] = None,
+    tactile_baud: int = 2_000_000,
+    tactile_threshold: float = 200.0,
+    pinch_flexion_delay: float = 0.0,
 ):
     """XHand finger + Franka wrist teleoperation from a single camera."""
     config_path = get_default_config_path(robot_name, retargeting_type, hand_type)
@@ -345,6 +484,11 @@ def main(
         camera_path=camera_path,
         camera_serial=camera_serial,
         use_display=not no_display,
+        print_currents=print_currents,
+        tactile_port=tactile_port,
+        tactile_baud=tactile_baud,
+        tactile_threshold=tactile_threshold,
+        pinch_flexion_delay=pinch_flexion_delay,
     ).run()
 
 

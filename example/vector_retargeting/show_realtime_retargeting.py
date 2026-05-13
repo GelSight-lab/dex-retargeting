@@ -134,6 +134,19 @@ def start_retargeting(queue: multiprocessing.Queue, robot_dir: str, config_path:
 
     print(f"\nRetargeting to Sapien mapping: {retargeting_to_sapien}\n")
 
+    # If queue is None, run in no-camera mode: render the robot at its joint-limit
+    # midpoint and just keep the viewer responsive. Useful for inspecting tip-offset
+    # spheres / URDF edits without needing a camera.
+    if queue is None:
+        logger.info("No-camera mode: rendering robot at midpoint qpos. Close the viewer to exit.")
+        joint_limits = retargeting.optimizer.robot.joint_limits
+        midpoint = joint_limits.mean(axis=1)
+        robot.set_qpos(midpoint[retargeting_to_sapien])
+        while not viewer.closed:
+            for _ in range(2):
+                viewer.render()
+        return
+
     while True:
         try:
             bgr = queue.get(timeout=5)
@@ -176,24 +189,33 @@ def start_retargeting(queue: multiprocessing.Queue, robot_dir: str, config_path:
             viewer.render()
 
 
-def produce_frame(queue: multiprocessing.Queue, camera_path: Optional[str] = None):
+def produce_frame(queue: multiprocessing.Queue, camera_path: Optional[str] = None,
+                  camera_serial: Optional[str] = None):
     if camera_path is None:
         try:
             import pyrealsense2 as rs
 
             ctx = rs.context()
-            devices = ctx.query_devices()
-            d435 = None
-            for dev in devices:
-                if "D435" in dev.get_info(rs.camera_info.name):
-                    d435 = dev
-                    break
-            if d435 is None:
-                raise RuntimeError("No RealSense D435 found")
+            devices = list(ctx.query_devices())
+            chosen = None
+            if camera_serial is not None:
+                for dev in devices:
+                    if dev.get_info(rs.camera_info.serial_number) == camera_serial:
+                        chosen = dev
+                        break
+                if chosen is None:
+                    raise RuntimeError(f"No RealSense with serial {camera_serial!r} found")
+            else:
+                for dev in devices:
+                    if "D435" in dev.get_info(rs.camera_info.name):
+                        chosen = dev
+                        break
+                if chosen is None:
+                    raise RuntimeError("No RealSense D435 found")
 
             pipeline = rs.pipeline()
             config = rs.config()
-            config.enable_device(d435.get_info(rs.camera_info.serial_number))
+            config.enable_device(chosen.get_info(rs.camera_info.serial_number))
             config.enable_stream(rs.stream.color, 640, 480, rs.format.bgr8, 30)
             pipeline.start(config)
 
@@ -229,6 +251,8 @@ def main(
     retargeting_type: RetargetingType,
     hand_type: HandType,
     camera_path: Optional[str] = None,
+    camera_serial: Optional[str] = None,
+    no_camera: bool = False,
 ):
     """
     Detects the human hand pose from a video and translates the human pose trajectory into a robot pose trajectory.
@@ -246,9 +270,16 @@ def main(
         Path(__file__).absolute().parent.parent.parent / "assets" / "robots" / "hands"
     )
 
+    if no_camera:
+        # No-camera mode: skip the producer entirely, run the consumer with queue=None
+        # so it renders the robot at its midpoint qpos and just keeps the viewer alive.
+        start_retargeting(None, str(robot_dir), str(config_path))
+        print("done")
+        return
+
     queue = multiprocessing.Queue(maxsize=1000)
     producer_process = multiprocessing.Process(
-        target=produce_frame, args=(queue, camera_path)
+        target=produce_frame, args=(queue, camera_path, camera_serial)
     )
     consumer_process = multiprocessing.Process(
         target=start_retargeting, args=(queue, str(robot_dir), str(config_path))

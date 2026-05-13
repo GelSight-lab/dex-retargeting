@@ -14,7 +14,7 @@ class XHandControlExample:
             self._hand_command.finger_command[i].ki = 0
             self._hand_command.finger_command[i].kd = 0
             self._hand_command.finger_command[i].position = position
-            self._hand_command.finger_command[i].tor_max = 300
+            self._hand_command.finger_command[i].tor_max = 200
             self._hand_command.finger_command[i].mode = mode
 
     def exam_enumerate_devices(self, protocol: str):

@@ -248,27 +248,54 @@ def run_retarget_and_control(
 
 # ── producer process ──────────────────────────────────────────────────────────
 
-def produce_frame(queue: multiprocessing.Queue, camera_path: Optional[str] = None):
-    """Capture frames from RealSense (preferred) or OpenCV and push to queue."""
+def produce_frame(queue: multiprocessing.Queue, camera_path: Optional[str] = None,
+                  camera_model: Optional[str] = None,
+                  camera_serial: Optional[str] = None):
+    """Capture frames from RealSense (preferred) or OpenCV and push to queue.
+
+    Camera selection when camera_path is None:
+      - camera_serial given: open that exact device by serial number.
+      - camera_model given (e.g. "D415"): open that exact model.
+      - both None: prefer D435, fall back to D415.
+    """
     if camera_path is None:
         try:
             import pyrealsense2 as rs
 
             ctx = rs.context()
-            d435 = None
-            for dev in ctx.query_devices():
-                if "D435" in dev.get_info(rs.camera_info.name):
-                    d435 = dev
-                    break
-            if d435 is None:
-                raise RuntimeError("No RealSense D435 found")
+            devices = list(ctx.query_devices())
+            chosen = None
+            if camera_serial is not None:
+                for dev in devices:
+                    if dev.get_info(rs.camera_info.serial_number) == camera_serial:
+                        chosen = dev
+                        break
+                if chosen is None:
+                    raise RuntimeError(f"No RealSense with serial {camera_serial!r} found")
+            elif camera_model is not None:
+                for dev in devices:
+                    if camera_model.upper() in dev.get_info(rs.camera_info.name).upper():
+                        chosen = dev
+                        break
+                if chosen is None:
+                    raise RuntimeError(f"No RealSense {camera_model} found")
+            else:
+                for preferred in ("D435", "D415"):
+                    for dev in devices:
+                        if preferred in dev.get_info(rs.camera_info.name):
+                            chosen = dev
+                            break
+                    if chosen is not None:
+                        break
+                if chosen is None:
+                    raise RuntimeError("No RealSense D435 or D415 found")
 
             pipeline = rs.pipeline()
             cfg = rs.config()
-            cfg.enable_device(d435.get_info(rs.camera_info.serial_number))
+            cfg.enable_device(chosen.get_info(rs.camera_info.serial_number))
             cfg.enable_stream(rs.stream.color, 640, 480, rs.format.bgr8, 30)
             pipeline.start(cfg)
-            logger.info("RealSense D435 opened")
+            logger.info(f"RealSense opened: {chosen.get_info(rs.camera_info.name)}")
 
             while True:
                 frames = pipeline.wait_for_frames()
@@ -303,6 +330,8 @@ def main(
     retargeting_type: RetargetingType = RetargetingType.dexpilot,
     hand_type: HandType = HandType.right,
     camera_path: Optional[str] = None,
+    camera_model: Optional[str] = None,
+    camera_serial: Optional[str] = None,
     protocol: str = "EtherCAT",
     serial_port: str = "/dev/ttyUSB0",
     baud_rate: int = 3000000,
@@ -323,7 +352,8 @@ def main(
     queue: multiprocessing.Queue = multiprocessing.Queue(maxsize=4)
 
     producer = multiprocessing.Process(
-        target=produce_frame, args=(queue, camera_path), daemon=True
+        target=produce_frame, args=(queue, camera_path, camera_model, camera_serial),
+        daemon=True,
     )
     consumer = multiprocessing.Process(
         target=run_retarget_and_control,

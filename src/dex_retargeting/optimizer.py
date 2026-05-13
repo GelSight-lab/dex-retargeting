@@ -1,5 +1,5 @@
 from abc import abstractmethod
-from typing import List, Optional
+from typing import Any, Dict, List, Optional
 
 import nlopt
 import numpy as np
@@ -346,6 +346,12 @@ class DexPilotOptimizer(Optimizer):
         eta1=1e-4,
         eta2=3e-2,
         scaling=1.0,
+        wrist_weight: Optional[float] = None,
+        thumb_base_link_name: Optional[str] = None,
+        thumb_end_link_name: Optional[str] = None,
+        thumb_finger_angle_pairs: Optional[List[Dict[str, Any]]] = None,
+        pinch_abduction_reward_weight: float = 0.0,
+        pinch_abduction_joint_name: Optional[str] = None,
     ):
         if len(finger_tip_link_names) < 2 or len(finger_tip_link_names) > 5:
             raise ValueError(
@@ -396,6 +402,87 @@ class DexPilotOptimizer(Optimizer):
 
         self.opt.set_ftol_abs(1e-6)
 
+        # Wrist-to-fingertip weight (default: len_proj + num_fingers, same as original)
+        self.wrist_weight = wrist_weight
+
+        # Thumb-vs-finger angle terms: penalize deviation of the angle between the thumb direction
+        # vector and each listed finger's direction vector from a per-pair target angle.
+        # Direction vectors are (end_link_pos - base_link_pos). The thumb endpoints are shared
+        # across all pairs. Loss = sum_pairs weight * (cos(thumb_dir . finger_dir) - cos(target))^2.
+        #
+        # self.thumb_finger_pairs is a list of (thumb_base_idx, thumb_end_idx, finger_base_idx,
+        # finger_end_idx, weight, cos_target, pinch_idx) tuples. pinch_idx is the index into
+        # self.projected[:num_fingers-1] that gates this term — the angle loss is only added
+        # when that thumb-finger pair is currently pinched. pinch_idx=None => always active.
+        # Empty list => term disabled.
+        self.thumb_finger_pairs: List[tuple] = []
+        pairs = thumb_finger_angle_pairs or []
+        if pairs:
+            if thumb_base_link_name is None or thumb_end_link_name is None:
+                raise ValueError(
+                    "thumb_base_link_name and thumb_end_link_name are required when "
+                    "thumb_finger_angle_pairs is non-empty"
+                )
+            needed = {thumb_base_link_name, thumb_end_link_name}
+            for pair in pairs:
+                needed.add(pair["finger_base_link_name"])
+                needed.add(pair["finger_end_link_name"])
+            for name in needed:
+                if name not in self.computed_link_names:
+                    self.computed_link_names.append(name)
+            self.computed_link_indices = self.get_link_indices(self.computed_link_names)
+
+            # Map each pair to a projection index by matching finger keywords against the
+            # non-thumb fingertip names. self.projected[k] corresponds to finger_tip_link_names[k+1].
+            finger_keywords = ("index", "middle", "mid", "ring", "pinky", "little")
+            def _keyword(name: str) -> Optional[str]:
+                lname = name.lower()
+                for kw in finger_keywords:
+                    if kw in lname:
+                        return "mid" if kw == "middle" else ("pinky" if kw == "little" else kw)
+                return None
+            tip_keywords = [_keyword(n) for n in finger_tip_link_names[1:]]
+
+            thumb_base_idx = self.computed_link_names.index(thumb_base_link_name)
+            thumb_end_idx = self.computed_link_names.index(thumb_end_link_name)
+            for pair in pairs:
+                weight = float(pair.get("weight", 0.0))
+                if weight <= 0.0:
+                    continue
+                finger_base_idx = self.computed_link_names.index(pair["finger_base_link_name"])
+                finger_end_idx = self.computed_link_names.index(pair["finger_end_link_name"])
+                cos_target = float(np.cos(np.deg2rad(float(pair.get("angle_deg", 0.0)))))
+                kw = _keyword(pair["finger_base_link_name"]) or _keyword(pair["finger_end_link_name"])
+                pinch_idx = tip_keywords.index(kw) if kw in tip_keywords else None
+                self.thumb_finger_pairs.append(
+                    (thumb_base_idx, thumb_end_idx, finger_base_idx, finger_end_idx, weight, cos_target, pinch_idx)
+                )
+
+        # Pinch abduction reward: when ANY thumb-finger pinch is active (any
+        # self.projected[:num_fingers-1] is True), subtract `weight * x[idx]` from the loss
+        # so the optimizer is rewarded for opening the abduction joint wider during pinches.
+        # Linear reward → constant gradient; the joint's upper limit caps how far it goes.
+        self.pinch_abduction_reward_weight = float(pinch_abduction_reward_weight)
+        self.pinch_abduction_joint_idx: Optional[int] = None
+        if self.pinch_abduction_reward_weight > 0.0:
+            if pinch_abduction_joint_name is None:
+                # Auto-detect: first target joint whose name contains "thumb" and "bend".
+                for i, name in enumerate(target_joint_names):
+                    lname = name.lower()
+                    if "thumb" in lname and "bend" in lname:
+                        self.pinch_abduction_joint_idx = i
+                        break
+            else:
+                if pinch_abduction_joint_name in target_joint_names:
+                    self.pinch_abduction_joint_idx = target_joint_names.index(
+                        pinch_abduction_joint_name
+                    )
+            if self.pinch_abduction_joint_idx is None:
+                raise ValueError(
+                    "pinch_abduction_reward_weight > 0 but could not resolve the abduction "
+                    "joint. Set pinch_abduction_joint_name explicitly."
+                )
+
         # DexPilot cache
         (
             self.projected,
@@ -403,6 +490,15 @@ class DexPilotOptimizer(Optimizer):
             self.s2_project_index_task,
             self.projected_dist,
         ) = self.set_dexpilot_cache(self.num_fingers, eta1, eta2)
+
+        # Tactile gate. True = no gating (geometric pinch behaves as before). When set to
+        # False externally (e.g., via set_tactile_thumb_contact), all thumb-finger pinches
+        # are suppressed regardless of geometric distance.
+        self.tactile_thumb_contact: bool = True
+
+    def set_tactile_thumb_contact(self, in_contact: bool):
+        """Push the latest thumb-tactile state. Called from the teleop loop each frame."""
+        self.tactile_thumb_contact = bool(in_contact)
 
     @staticmethod
     def generate_link_indices(num_fingers):
@@ -467,6 +563,11 @@ class DexPilotOptimizer(Optimizer):
         target_vec_dist = np.linalg.norm(target_vector[:len_proj], axis=1)
         self.projected[:len_s1][target_vec_dist[0:len_s1] < self.project_dist] = True
         self.projected[:len_s1][target_vec_dist[0:len_s1] > self.escape_dist] = False
+        # Optional tactile AND-gate: if a tactile contact flag has been pushed and is False,
+        # suppress all thumb-finger pinches even when geometric distance says otherwise.
+        # set_tactile_thumb_contact() controls this; default True (no-op).
+        if not self.tactile_thumb_contact:
+            self.projected[:len_s1] = False
         self.projected[len_s1:len_proj] = np.logical_and(
             self.projected[:len_s1][self.s2_project_index_origin],
             self.projected[:len_s1][self.s2_project_index_task],
@@ -486,8 +587,7 @@ class DexPilotOptimizer(Optimizer):
             np.concatenate(
                 [
                     weight,
-                    np.ones(self.num_fingers, dtype=np.float32) * len_proj
-                    + self.num_fingers,
+                    np.ones(self.num_fingers, dtype=np.float32) * (self.wrist_weight if self.wrist_weight is not None else len_proj + self.num_fingers),
                 ]
             )
         )
@@ -538,7 +638,30 @@ class DexPilotOptimizer(Optimizer):
                 / (robot_vec.shape[0])
             ).sum()
             huber_distance = huber_distance.sum()
-            result = huber_distance.cpu().detach().item()
+
+            # Optional: penalize deviation of thumb-vs-finger angle from per-pair targets.
+            total_loss = huber_distance
+            if self.thumb_finger_pairs:
+                for tb, te, fb, fe, w, cos_target, pinch_idx in self.thumb_finger_pairs:
+                    if pinch_idx is not None and not self.projected[pinch_idx]:
+                        continue
+                    thumb_vec = torch_body_pos[te] - torch_body_pos[tb]
+                    finger_vec = torch_body_pos[fe] - torch_body_pos[fb]
+                    thumb_dir = thumb_vec / (torch.norm(thumb_vec) + 1e-6)
+                    finger_dir = finger_vec / (torch.norm(finger_vec) + 1e-6)
+                    cos_angle = torch.dot(thumb_dir, finger_dir)
+                    total_loss = total_loss + w * (cos_angle - cos_target) ** 2
+
+            result = total_loss.cpu().detach().item()
+
+            # Pinch abduction reward: gated on ANY thumb-finger pinch being active.
+            # Linear in x[idx]; gradient is a constant -weight added to grad[idx] below.
+            pinch_active = (
+                self.pinch_abduction_joint_idx is not None
+                and bool(self.projected[: self.num_fingers - 1].any())
+            )
+            if pinch_active:
+                result -= self.pinch_abduction_reward_weight * float(x[self.pinch_abduction_joint_idx])
 
             if grad.size > 0:
                 jacobians = []
@@ -553,7 +676,7 @@ class DexPilotOptimizer(Optimizer):
 
                 # Note: the joint order in this jacobian is consistent pinocchio
                 jacobians = np.stack(jacobians, axis=0)
-                huber_distance.backward()
+                total_loss.backward()
                 grad_pos = torch_body_pos.grad.cpu().numpy()[:, None, :]
 
                 # Convert the jacobian from pinocchio order to target order
@@ -569,6 +692,9 @@ class DexPilotOptimizer(Optimizer):
                 # which is equivalent to fully opened the hand
                 # In our implementation, we regularize the joint angles to the previous joint angles
                 grad_qpos += 2 * self.norm_delta * (x - last_qpos)
+
+                if pinch_active:
+                    grad_qpos[self.pinch_abduction_joint_idx] -= self.pinch_abduction_reward_weight
 
                 grad[:] = grad_qpos[:]
 

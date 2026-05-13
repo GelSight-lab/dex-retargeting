@@ -34,6 +34,24 @@ xhand_control = _load_xhand_control()
 # Retargeting output indices → xhand finger order
 _RETARGETING_TO_XHAND = np.array([9, 10, 11, 0, 1, 2, 3, 4, 7, 8, 5, 6])
 
+# XHand hardware finger indices for the three thumb DOFs (bend, rota1, rota2).
+THUMB_FINGER_INDICES = (9, 10, 11)
+# XHand hardware finger indices for the three index DOFs (bend, joint1, joint2).
+INDEX_FINGER_INDICES = (0, 1, 2)
+# Thumb + index DOFs (all six).
+THUMB_INDEX_FINGER_INDICES = THUMB_FINGER_INDICES + INDEX_FINGER_INDICES
+# Thumb + index FLEXION DOFs only (excluding the abduction/bend joints at indices 9 and 0).
+THUMB_INDEX_FLEXION_INDICES = (10, 11, 1, 2)
+# DOFs whose position goal is offset during pinch (closed-loop on tactile sum):
+#   q_offset is driven by  q_offset += k_i · (target_sum − tactile_sum)  while pinching
+#   q_goal[i] = q_current[i] + q_offset    for each xhand index below
+# Both proximal and distal flexion of the thumb and index participate in the grip.
+# - xhand 1  = right_hand_index_joint1       (index proximal flexion)
+# - xhand 2  = right_hand_index_joint2       (index distal flexion)
+# - xhand 10 = right_hand_thumb_rota_joint1  (thumb proximal flexion)
+# - xhand 11 = right_hand_thumb_rota_joint2  (thumb distal flexion)
+TACTILE_MODULATED_INDICES = (1, 2, 10, 11)
+
 
 class XHandController:
     """
@@ -77,12 +95,44 @@ class XHandController:
             self._cmd.finger_command[i].mode = mode
         self._device.send_command(self._hand_id, self._cmd)
 
+    def set_tor_max(self, value, indices=None):
+        """Update tor_max on the given xhand finger indices (default: all 12).
+        SDK expects an int, so the value is rounded. Takes effect on next send()."""
+        v = int(round(float(value)))
+        for i in (range(12) if indices is None else indices):
+            self._cmd.finger_command[i].tor_max = v
+
     def send(self, qpos: np.ndarray):
         """Send 12 joint positions (retargeting order → xhand order)."""
         qpos_xhand = qpos[_RETARGETING_TO_XHAND]
         for i in range(12):
             self._cmd.finger_command[i].position = float(qpos_xhand[i])
         self._device.send_command(self._hand_id, self._cmd)
+
+    def send_with_override(self, qpos: np.ndarray, position_overrides):
+        """Same as send(), but per-finger position overrides (xhand-order index → value)
+        are applied on top of `qpos`, so specific joints can be commanded to a custom
+        position goal (e.g. DexForce's force-informed target)."""
+        qpos_xhand = qpos[_RETARGETING_TO_XHAND]
+        for i in range(12):
+            self._cmd.finger_command[i].position = float(qpos_xhand[i])
+        for xhand_idx, pos in position_overrides.items():
+            self._cmd.finger_command[xhand_idx].position = float(pos)
+        self._device.send_command(self._hand_id, self._cmd)
+
+    def read_positions(self) -> np.ndarray:
+        """Return the current 12 joint positions in xhand hardware order."""
+        err, state = self._device.read_state(self._hand_id, False)
+        if err.error_code != 0:
+            return np.zeros(12)
+        return np.array([state.finger_state[i].position for i in range(12)])
+
+    def read_torques(self) -> np.ndarray:
+        """Return torque for each of the 12 fingers (xhand order)."""
+        err, state = self._device.read_state(self._hand_id, False)
+        if err.error_code != 0:
+            return np.zeros(12)
+        return np.array([state.finger_state[i].torque for i in range(12)])
 
     def close(self):
         """Set powerless and close device."""

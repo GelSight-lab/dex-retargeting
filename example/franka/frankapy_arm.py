@@ -564,6 +564,10 @@ class FrankaPyArm:
     def get_joints(self):
         return np.array(self.robot.get_joints())
 
+    def get_joint_torques(self):
+        """Return current joint torques (7-element array, N·m)."""
+        return np.array(self.robot.get_joint_torques())
+
     def open_gripper(self):
         if self.use_gripper:
             self.robot.open_gripper()
